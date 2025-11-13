@@ -1,0 +1,18 @@
+{
+  "name": "mood-support-bot",
+  "version": "1.0.0",
+  "description": "A compassionate companion chatbot to support emotional wellbeing",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "keywords": ["chatbot", "mental-health", "support", "ai"],
+  "author": "",
+  "license": "CC0-1.0",
+  "dependencies": {
+    "express": "^4.18.2",
+    "cors": "^2.8.5",
+    "dotenv": "^16.3.1"
+  }
+}
