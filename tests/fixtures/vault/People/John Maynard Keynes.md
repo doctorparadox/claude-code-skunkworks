@@ -1,0 +1,4 @@
+---
+aliases: Keynes
+---
+Economist.
