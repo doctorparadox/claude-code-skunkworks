@@ -176,3 +176,72 @@ def test_cli_end_to_end(tmp_path, capsys):
     assert len(rows) > 5
     data = json.loads((tmp_path / "link-opportunities.json").read_text())
     assert data["opportunities"][0]["score"] >= data["opportunities"][-1]["score"]
+
+
+def test_derived_variants():
+    from linkweaver.matcher import derived_variants
+    assert derived_variants("artificial intelligence (AI)") == ["artificial intelligence", "AI"]
+    assert derived_variants("free speech (1A)") == ["free speech"]
+    assert derived_variants("The New Deal") == ["New Deal"]
+    assert derived_variants("World War II Timeline") == ["World War II"]
+    assert derived_variants("Donald Trump") == []
+
+
+def _note(title, folder="Concepts", aliases=()):
+    from linkweaver.vault import Note
+    rel = f"{folder}/{title}"
+    return Note(title=title, rel_path=rel, url=publish_url(BASE, rel), aliases=list(aliases))
+
+
+def _post(html, i=0):
+    from linkweaver.sources import Post
+    return Post(id=str(i), title=f"P{i}", url=f"https://doctorparadox.net/p{i}/", html=html)
+
+
+def test_real_world_title_patterns():
+    notes = [_note("artificial intelligence (AI)"), _note("The Supreme Court"),
+             _note("World War II Timeline", "Timelines"), _note("World War II", "Events"),
+             _note("Donald Trump", "People"), _note("The New Deal", "Events"),
+             _note("New Deal Timeline", "Timelines")]
+    a = analyze(notes, [_post("<p>AI and a Supreme Court ruling after World War II. "
+                              "Donald Trump Jr met Donald Trump. A New Deal program.</p>")])
+    got = {(o.matched_text, o.note.rel_path) for o in a.opportunities}
+    assert ("AI", "Concepts/artificial intelligence (AI)") in got
+    assert ("Supreme Court", "Concepts/The Supreme Court") in got
+    # The explicit "World War II" page beats the variant derived from the timeline.
+    assert ("World War II", "Events/World War II") in got
+    assert ("New Deal", "Events/The New Deal") in got
+    trump = next(o for o in a.opportunities if o.note.title == "Donald Trump")
+    assert trump.mentions == 1 and "Jr met **Donald Trump**" in trump.context
+    assert not a.ambiguous
+
+
+def test_dictionary_words_rank_below_names():
+    notes = [_note("ideology"), _note("Robert Mueller", "People")]
+    # Like the real Russia-cast post: a generic word 50+ times, a name a few times.
+    posts = [_post("<p>" + "ideology " * 50 + " Robert Mueller. " * 3 + "</p>")]
+    opps = {o.note.title: o.score for o in analyze(notes, posts).opportunities}
+    assert opps["Robert Mueller"] > opps["ideology"]
+
+
+def test_gap_phrases_drop_job_titles():
+    posts = [_post("<p>President Trump and Vice President Vance met Special Counsel Jack Smith.</p>", i)
+             for i in range(2)]
+    gaps = dict(analyze([_note("Unrelated Page")], posts).gaps)
+    assert "Jack Smith" in gaps
+    assert not {"President Trump", "Vice President", "Vice President Vance", "Special Counsel"} & set(gaps)
+
+
+def test_publish_url_keeps_parentheses():
+    assert publish_url(BASE, "Dictionaries/Politics/free speech (1A)") == \
+        f"{BASE}/Dictionaries/Politics/free+speech+(1A)"
+
+
+def test_case_rules_for_proper_nouns_and_dictionary_terms():
+    notes = [_note("The Enlightenment", "Events"), _note("voting rights"), _note("Reconstruction", "Events")]
+    a = analyze(notes, [_post("<p>Spiritual enlightenment. The Voting Rights Act passed. "
+                              "Voting rights matter. Economic reconstruction began.</p>")])
+    got = {(o.note.title, o.matched_text) for o in a.opportunities}
+    # Plain capitalized titles still match lowercase ("Reconstruction" / "reconstruction");
+    # only "The ..." short forms are proper nouns.
+    assert got == {("voting rights", "Voting rights"), ("Reconstruction", "reconstruction")}

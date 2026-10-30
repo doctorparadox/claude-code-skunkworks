@@ -92,7 +92,7 @@ def _scalar(v: str):
 def publish_url(base_url: str, rel_path: str, permalink: str | None = None) -> str:
     """Obsidian Publish style URL: spaces become '+', other characters are percent-encoded."""
     path = permalink.strip("/") if permalink else rel_path
-    encoded = "/".join(quote(seg.replace(" ", "+"), safe="+") for seg in path.split("/"))
+    encoded = "/".join(quote(seg.replace(" ", "+"), safe="+()") for seg in path.split("/"))
     return f"{base_url.rstrip('/')}/{encoded}"
 
 

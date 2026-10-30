@@ -53,46 +53,93 @@ def _is_acronym(term: str) -> bool:
     return len(letters) >= 2 and all(c.isupper() for c in letters) and " " not in term
 
 
+def derived_variants(title: str) -> list[str]:
+    """Shorter names a post is likely to use for a page title, e.g.
+    "artificial intelligence (AI)" -> "artificial intelligence", "AI";
+    "The New Deal" -> "New Deal"; "World War II Timeline" -> "World War II"."""
+    return [v for tier in _derived_tiers(title) for v in tier]
+
+
+def _derived_tiers(title: str) -> tuple[list[str], list[str]]:
+    # Second tier: names borrowed from a timeline page, which lose to any other
+    # page's claim ("New Deal" means "The New Deal", not "New Deal Timeline").
+    main, timeline = [], []
+    m = re.match(r"^(.*\S)\s*\(([^)]+)\)$", title)
+    if m:
+        main.append(m.group(1))
+        if _is_acronym(m.group(2)):
+            main.append(m.group(2))
+    for base in [title, *main]:
+        if base.lower().startswith("the ") and len(base) > 4:
+            main.append(base[4:])
+    for base in [title, *main]:
+        if base.lower().endswith(" timeline") and len(base) > 9:
+            timeline.append(base[:-9])
+    dedupe = lambda xs, seen: [x for x in dict.fromkeys(xs) if x != title and x not in seen]
+    main = dedupe(main, ())
+    return main, dedupe(timeline, main)
+
+
 def build_terms(notes: list[Note], stoplist: set[str], min_len: int = MIN_TERM_LEN):
-    """Map lowercased term -> note. Acronyms (e.g. GDP) are kept even if short
-    and are matched case-sensitively."""
+    """Map lowercased term -> (term, note). Titles and aliases come first; derived
+    variants only fill in names nobody claimed explicitly. Acronyms (e.g. GDP)
+    are kept even if short and are matched case-sensitively."""
     terms: dict[str, tuple[str, Note]] = {}
     ambiguous: dict[str, list[Note]] = defaultdict(list)
     skipped: list[str] = []
-    for note in notes:
-        for term in [note.title, *note.aliases]:
+    explicit = [(n, t) for n in notes for t in [n.title, *n.aliases]]
+    tiers = [_derived_tiers(" ".join(n.title.split())) for n in notes]
+    proper = {(t.lower(), id(n)) for n, (main, tl) in zip(notes, tiers) if n.title.lower().startswith("the ")
+              for t in [*main, *tl] if t[:1].isupper()}
+    derived = [(n, t) for n, (main, _) in zip(notes, tiers) for t in main]
+    from_timelines = [(n, t) for n, (_, tl) in zip(notes, tiers) for t in tl]
+    for pass_no, candidates in enumerate((explicit, derived, from_timelines)):
+        claimed = set(terms) | set(ambiguous)
+        for note, term in candidates:
             term = " ".join(term.split())
             key = term.lower()
             if not term or key in stoplist or (len(term) < min_len and not _is_acronym(term)):
                 skipped.append(term)
                 continue
+            if pass_no > 0 and key in claimed:
+                continue
+            if key in ambiguous:
+                if note not in ambiguous[key]:
+                    ambiguous[key].append(note)
+                continue
             if key in terms and terms[key][1] is not note:
-                if not ambiguous[key]:
-                    ambiguous[key].append(terms[key][1])
-                ambiguous[key].append(note)
+                ambiguous[key] = [terms.pop(key)[1], note]
                 continue
             terms[key] = (term, note)
-    # A term shared by several pages can't be linked automatically.
-    for key in ambiguous:
-        terms.pop(key, None)
-    return terms, dict(ambiguous), skipped
+    proper_keys = {key for key, (_, note) in terms.items() if (key, id(note)) in proper}
+    return terms, dict(ambiguous), skipped, proper_keys
 
 
-def _compile(terms: dict[str, tuple[str, Note]]):
+def _compile(terms: dict[str, tuple[str, Note]], proper: set[str] = frozenset()):
     def alternation(keys):
         keys = sorted(keys, key=len, reverse=True)
         return "|".join(re.escape(k).replace(r"\ ", r"\s+") for k in keys)
 
     suffix = r"(?:'s|’s|s|es)?"
-    bound_l, bound_r = r"(?<![\w\-])", r"(?![\w\-])"
-    acr = [original for _, (original, _) in terms.items() if _is_acronym(original)]
-    words = [key for key, (original, _) in terms.items() if not _is_acronym(original)]
+    # "Donald Trump Jr" is a different person from "Donald Trump".
+    bound_l, bound_r = r"(?<![\w\-])", r"(?![\w\-])(?!,?\s+(?:Jr|Sr)\b)"
+    # Terms match any capitalization ("Communism" / "communism"), except the
+    # short form of a "The ..." title: that "The" marks a proper noun, so
+    # "Enlightenment" (from "The Enlightenment") skips "spiritual enlightenment".
+    acr = [original for original, _ in terms.values() if _is_acronym(original)]
+    cased = [original for key, (original, _) in terms.items() if key in proper and not _is_acronym(original)]
+    rest = [key for key, (original, _) in terms.items() if key not in proper and not _is_acronym(original)]
     patterns = []
-    if words:
-        patterns.append(re.compile(f"{bound_l}({alternation(words)}){suffix}{bound_r}", re.I))
+    if rest:
+        patterns.append(re.compile(f"{bound_l}({alternation(rest)}){suffix}{bound_r}", re.I))
+    if cased:
+        patterns.append(re.compile(f"{bound_l}({alternation(cased)}){suffix}{bound_r}"))
     if acr:
         patterns.append(re.compile(f"{bound_l}({alternation(acr)})s?{bound_r}"))
     return patterns
+
+
+_NEXT_CAPITALIZED = re.compile(r"[ \t]+[A-Z][a-z]")
 
 
 def _find_mentions(text: str, patterns, terms) -> dict[str, list[re.Match]]:
@@ -107,6 +154,11 @@ def _find_mentions(text: str, patterns, terms) -> dict[str, list[re.Match]]:
         if m.start() < last_end:
             continue
         key = " ".join(m.group(1).split()).lower()
+        # A dictionary term that opens a longer capitalized name is part of that
+        # name: "voting rights" in "Voting Rights Act", "civil rights" in "Civil Rights Division".
+        if key in terms and terms[key][0] == key and m.group(0)[0].isupper() \
+                and _NEXT_CAPITALIZED.match(text, m.end()):
+            continue
         if key in terms:
             by_term[key].append(m)
             last_end = m.end()
@@ -125,6 +177,12 @@ _PHRASE_RE = re.compile(
     r"(?:\s+(?:[A-Z][a-z]+|[A-Z]{2,})){1,3})(?![\w])"
 )
 _PHRASE_NOISE = {"The", "A", "An", "This", "That", "In", "On", "And", "But", "It", "I", "We", "If", "So", "My"}
+# Job titles in front of names ("President Trump") and on their own aren't topics.
+_ROLE_PREFIX = re.compile(
+    r"^(?:(?:Former|Acting|Then)\s+)?(?:President|Vice\s+President|Senator|Sen|Rep|Representative|Gov|Governor|"
+    r"Judge|Justice|Chief\s+Justice|Secretary|Attorney\s+General|Special\s+Counsel|General|Speaker|"
+    r"Mr|Mrs|Ms|Dr|Prime\s+Minister|Leader)(?:\s+|$)"
+)
 
 
 def _candidate_phrases(text: str) -> set[str]:
@@ -134,6 +192,7 @@ def _candidate_phrases(text: str) -> set[str]:
             words = m.group(1).split()
             while words and words[0] in _PHRASE_NOISE:
                 words = words[1:]
+            words = _ROLE_PREFIX.sub("", " ".join(words)).split()
             if len(words) >= 2:
                 out.add(" ".join(words))
     return out
@@ -148,8 +207,8 @@ def analyze(
     gap_limit: int = 50,
 ) -> Analysis:
     stoplist = {s.lower() for s in (stoplist if stoplist is not None else DEFAULT_STOPLIST)}
-    terms, ambiguous, skipped = build_terms(notes, stoplist, min_len)
-    patterns = _compile(terms)
+    terms, ambiguous, skipped, proper = build_terms(notes, stoplist, min_len)
+    patterns = _compile(terms, proper)
     note_by_url = {normalize_url(n.url): n for n in notes}
     post_by_url = {normalize_url(p.url): p for p in posts if p.url}
 
@@ -186,7 +245,11 @@ def analyze(
         key = opp.term.lower()
         idf = math.log((n_posts + 1) / (df[key] + 1)) + 1
         specificity = 1 + 0.25 * (len(key.split()) - 1)
-        opp.score = round(idf * (1 + math.log(opp.mentions)) * specificity, 2)
+        # A one-word lowercase title ("ideology") is a dictionary word: it shows
+        # up constantly and is a weaker link than a name or a phrase.
+        if " " not in key and opp.term == opp.term.lower():
+            specificity *= 0.6
+        opp.score = round(idf * (1 + 0.5 * math.log(min(opp.mentions, 10))) * specificity, 2)
     raw.sort(key=lambda o: (-o.score, o.post.title, o.note.title))
 
     backlinked: dict[str, list[Post]] = {}
